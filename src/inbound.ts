@@ -351,6 +351,11 @@ export class InboundRouter {
         cancelAck: () => this.acks?.cancel(sender),
         ...(this.approvalSelfCheck === undefined ? {} : { approvalSelfCheck: this.approvalSelfCheck }),
         ...(this.approvalPolicy === undefined ? {} : { approvalPolicy: this.approvalPolicy }),
+        // D56: the phone can retake the WeChat session's model. The bridge owns
+        // the switch so the plugin's own pin does not revert it on the next wake.
+        adoptModelSelection: (selection) => this.bridge.adoptModelSelection(selection),
+        releaseModelSelection: () => this.bridge.releaseModelSelection(),
+        modelStatus: () => this.bridge.routeSummary() ?? undefined,
         // D29: only commands with a side effect get a line in the agent's context.
         note: (text: string) => this.bridge.noteCommand(text),
         record,

@@ -40,7 +40,14 @@ import { setApprovalPolicy } from "@deepseek-ai/dsh-user-approval";
 type AgentPresetsService = { mount(ctx: unknown, id?: string): Promise<unknown> };
 
 import type { ClawbotConfig } from "./config.js";
-import { markSessionCreated, wasSessionCreated } from "./state.js";
+import {
+  clearModelChoice,
+  markSessionCreated,
+  readModelChoice,
+  saveModelChoice,
+  wasSessionCreated,
+  type ModelChoice,
+} from "./state.js";
 import { PendingRegistry, type PendingAnswer } from "./pending.js";
 import { TypingIndicator } from "./typing.js";
 import { HOLD_MESSAGE, INCOMING_WAIT_MS, MAX_HOLDS, MAX_RESTARTS, TOGETHER_HINT, mayRestartTurn, shouldHoldReply } from "./coalesce.js";
@@ -757,8 +764,37 @@ export class WechatBridge {
   private readonly selectionRef: ModelSelectionRef = { current: undefined, assembled: undefined };
 
   /**
-   * What this session should route to: the plugin's own pin when configured,
-   * otherwise the deployment default.
+   * The model the owner picked from WeChat (`#模型 N`, D56), or null once
+   * released. Loaded once from disk; written through on every adopt/release.
+   *
+   * Before D56 the plugin re-imposed its pin (or the deployment default) on
+   * every wake (`recordSelection`), so the host's own per-session selection —
+   * written by the desktop picker or by `#模型 N` — was reverted on the very
+   * next message. The owner's words for that: 「微信会话我没办法改变对话模型」.
+   * This choice is deliberately the TOP authority: it is newer than whatever
+   * the settings pinned, and it survives restarts through the state file.
+   */
+  private phoneChoice: ModelChoice | null | undefined;
+
+  /** The phone's stored choice, read from disk once. */
+  private readPhoneChoice(): ModelChoice | null {
+    if (this.phoneChoice === undefined) {
+      this.phoneChoice = readModelChoice() ?? null;
+      if (this.phoneChoice !== null) {
+        const when = this.phoneChoice.at === undefined ? "" : new Date(this.phoneChoice.at).toISOString();
+        logger.info(
+          `model selection: 微信指定的 ${this.phoneChoice.provider}/${this.phoneChoice.model}`
+          + `${this.phoneChoice.reasoningEffort === undefined ? "" : ` reasoningEffort=${this.phoneChoice.reasoningEffort}`} 生效${when === "" ? "" : `（${when} 指定）`}`,
+        );
+      }
+    }
+    return this.phoneChoice;
+  }
+
+  /**
+   * What this session should route to: the phone's own pick when one exists
+   * (D56), else the plugin's pin when configured, otherwise the deployment
+   * default.
    *
    * The default-following branch is why choosing a model in the web UI used to
    * move the bot as well — that picker writes through to the global
@@ -766,6 +802,16 @@ export class WechatBridge {
    * it. Setting `model` in this plugin's settings breaks that coupling.
    */
   private desiredSelection(): ModelSelection | undefined {
+    // The phone's pick is newer than the pin by construction: it is only ever
+    // set from `#模型 N`, and a settings-card model edit clears it again.
+    const phone = this.readPhoneChoice();
+    if (phone !== null) {
+      return {
+        provider: phone.provider,
+        model: phone.model,
+        ...(phone.reasoningEffort === undefined ? {} : { reasoningEffort: phone.reasoningEffort as ModelSelection["reasoningEffort"] }),
+      };
+    }
     const pinned = this.config.model;
     if (pinned !== undefined) {
       return {
@@ -837,8 +883,13 @@ export class WechatBridge {
       // (the host adds it for agents it composes; this plugin composes its own).
       installModelSelection(agentCtx, this.selectionRef);
       this.selectionInstalled.add(agentCtx);
+      const authority = this.readPhoneChoice() !== null
+        ? " ,微信指定的"
+        : this.config.model === undefined
+          ? " ,跟随全局默认"
+          : " ,插件自己钉的";
       logger.info(
-        `ensureAgent: model selection installed (${selection.provider}/${selection.model} reasoningEffort=${selection.reasoningEffort ?? "(default)"}${this.config.model === undefined ? " ,跟随全局默认" : " ,插件自己钉的"})`,
+        `ensureAgent: model selection installed (${selection.provider}/${selection.model} reasoningEffort=${selection.reasoningEffort ?? "(default)"}${authority})`,
       );
     } catch (err) {
       logger.warn(`ensureAgent: installModelSelection failed: ${String(err)}`);
@@ -855,6 +906,14 @@ export class WechatBridge {
    * everything would be worse than a possible bad pin.
    */
   async refreshSelection(): Promise<void> {
+    // A model edit on the settings card is the owner at the desktop taking the
+    // route back: the phone's pick is dropped, not layered under it (D56).
+    // Anything else the card edits does not come through here.
+    if (this.phoneChoice !== undefined && this.phoneChoice !== null) {
+      this.phoneChoice = null;
+      clearModelChoice();
+      logger.info("model selection: 微信指定的模型被设置卡的新值接管，已清掉");
+    }
     const next = this.desiredSelection();
     if (next === undefined) {
       logger.warn("refreshSelection: 既没有插件自己的设置,也读不到全局默认,保持原样");
@@ -887,6 +946,99 @@ export class WechatBridge {
       `refreshSelection: 微信会话现在走 ${next.provider}/${next.model} reasoningEffort=${next.reasoningEffort ?? "(默认)"}`,
     );
     await this.reportVisionReadiness();
+  }
+
+  /**
+   * Adopt the model the owner picked from WeChat (`#模型 N`, D56).
+   *
+   * This is the switch the settings pin used to swallow: the choice becomes
+   * the session's own durable selection (`recordSelection`), the live ref the
+   * next step routes by, and a state file the next start re-reads. A model
+   * that cannot be resolved is REFUSED rather than adopted — same rule as
+   * `refreshSelection`, for the same reason: a bad id would otherwise brick
+   * the next message. With no `llm` service the value is taken on trust.
+   */
+  async adoptModelSelection(selection: {
+    provider: string;
+    model: string;
+    reasoningEffort?: string;
+  }): Promise<{ ok: true } | { ok: false; message: string }> {
+    const llm = this.llmService();
+    if (llm !== undefined) {
+      try {
+        await llm.resolveModelInfo(selection.provider, selection.model);
+      } catch (err) {
+        const message = String((err as Error)?.message ?? err).slice(0, 200);
+        logger.warn(`adoptModelSelection: 解析不出 ${selection.provider}/${selection.model}(${message}),拒绝切换`);
+        return { ok: false, message };
+      }
+    }
+    const choice: ModelChoice = {
+      provider: selection.provider,
+      model: selection.model,
+      ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+      at: Date.now(),
+    };
+    this.phoneChoice = choice;
+    saveModelChoice(choice);
+    this.selectionRef.current = {
+      provider: choice.provider,
+      model: choice.model,
+      ...(choice.reasoningEffort === undefined ? {} : { reasoningEffort: choice.reasoningEffort as ModelSelection["reasoningEffort"] }),
+    };
+    // Deferring is the same deal as in recordSelection: the host refuses an
+    // append while it is publishing, and this may run from an event listener.
+    this.recordSelection("微信里切换");
+    logger.info(
+      `adoptModelSelection: 微信会话改走 ${choice.provider}/${choice.model} reasoningEffort=${choice.reasoningEffort ?? "(默认)"}，已记住（#模型 默认 可回设置）`,
+    );
+    await this.reportVisionReadiness();
+    return { ok: true };
+  }
+
+  /**
+   * Drop the phone's pick (`#模型 默认`, D56) and route by whatever the
+   * settings pin, else the deployment default, says — i.e. exactly what a
+   * restart without the override would do. The applied selection is returned
+   * with its source so the command can say which authority is in charge now.
+   */
+  async releaseModelSelection(): Promise<{
+    cleared: boolean;
+    selection?: { provider: string; model: string; reasoningEffort?: string };
+    from: "设置" | "部署默认" | "无";
+  }> {
+    const had = this.readPhoneChoice() !== null;
+    this.phoneChoice = null;
+    clearModelChoice();
+    const next = this.desiredSelection();
+    // No validation gate here: this is not a new value someone could typo,
+    // it is the already-configured truth, and a restart would apply it
+    // unvalidated too. Keeping the two paths identical is the point.
+    this.selectionRef.current = next;
+    if (next !== undefined) this.recordSelection("回默认");
+    const from = next === undefined ? "无" : this.config.model !== undefined ? "设置" : "部署默认";
+    logger.info(
+      had
+        ? `releaseModelSelection: 微信指定的模型已清掉，回到 ${next === undefined ? "(没有可用的默认)" : `${next.provider}/${next.model}`}`
+        : `releaseModelSelection: 本来就没在用微信指定的模型（当前 ${next === undefined ? "未知" : `${next.provider}/${next.model}`}）`,
+    );
+    await this.reportVisionReadiness();
+    return { cleared: had, ...(next === undefined ? {} : { selection: next }), from };
+  }
+
+  /**
+   * What the WeChat session routes to right now, with the authority label.
+   *
+   * Null when nothing is resolvable — including a composition whose services
+   * `currentRoute` reads are not injected (cordis throws for those, and this
+   * is now on the `#当前模式` / `#模型` hot path, not just the vision probe).
+   */
+  routeSummary(): { provider: string; model: string; source: string } | null {
+    try {
+      return this.currentRoute();
+    } catch {
+      return null;
+    }
   }
 
   /** Whether the given session id is the WeChat session. */
@@ -1212,14 +1364,21 @@ export class WechatBridge {
     // 模型 A、全局默认还是模型 B,日志就报成了 B。这个函数不只写日志,
     // routeTakesImages() 也用它决定
     // 附不附图:读错模型就可能按错的模态把图挡掉。
+    //
+    // **微信指定的模型(D56)排在一切前面**:刚 `#模型 N` 完、新的一轮还没发
+    // 出去时,请求头仍是旧模型,插件设置钉的也已被微信的选择盖过 —— 不把
+    // 它放最前面,附图判定和日志都会在新模型的第一轮报错对象。
+    const phone = this.readPhoneChoice();
     const pinned = this.config.provider !== undefined && this.config.model !== undefined
       ? { provider: this.config.provider, model: this.config.model }
       : undefined;
     const selection = this.ctx.get("agentDefaultModel")?.currentSelection();
-    const provider = pinned?.provider ?? routed?.provider ?? selection?.provider ?? live?.options.provider;
-    const model = pinned?.model ?? routed?.model ?? selection?.model ?? live?.options.model;
+    const provider = phone?.provider ?? pinned?.provider ?? routed?.provider ?? selection?.provider ?? live?.options.provider;
+    const model = phone?.model ?? pinned?.model ?? routed?.model ?? selection?.model ?? live?.options.model;
     // 来源要跟着一起报:报一个旧模型会让人白查一轮,宁可啰嗦一点说清数据来自哪。
-    const source = pinned !== undefined
+    const source = phone !== null
+      ? "微信指定"
+      : pinned !== undefined
       ? "插件配置"
       : routed?.provider !== undefined && routed?.model !== undefined
         ? "上一轮请求头"

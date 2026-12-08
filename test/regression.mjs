@@ -517,11 +517,12 @@ function check(name, ok, detail) {
   const bridge = readFileSync(join(ROOT, "src/bridge.ts"), "utf-8");
   // 请求头记的是上一轮的模型。刚在设置页换完模型、还没跑过一轮时,两者不一致 ——
   // 而 routeTakesImages() 也读这个函数来决定附不附图,读错就可能把图挡掉。
-  check("the pinned config outranks the last request header",
-    /const provider = pinned\?\.provider \?\? routed\?\.provider/.test(bridge)
-    && /const model = pinned\?\.model \?\? routed\?\.model/.test(bridge),
-    "settings-page provider+model is installed onto the agent, so it is what the next turn uses");
+  check("the phone pick outranks the pin, the pin outranks the last request header",
+    /const provider = phone\?\.provider \?\? pinned\?\.provider \?\? routed\?\.provider/.test(bridge)
+      && /const model = phone\?\.model \?\? pinned\?\.model \?\? routed\?\.model/.test(bridge),
+    "settings-page provider+model is installed onto the agent, so it is what the next turn uses; the phone's pick (D56) is newer still");
   check("the route reports 插件配置 as its own source", /"插件配置"/.test(bridge));
+  check("the route reports the phone's pick as its own source", /"微信指定"/.test(bridge));
 }
 
 // ------------------------------- 自动记忆是"第二个数据去向",必须默认关 + 披露

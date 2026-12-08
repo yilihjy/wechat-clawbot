@@ -568,7 +568,7 @@ export const BaseConfig = Schema.object({
   provider: Schema.string()
     .description("固定这个 bot 用的 provider(如 deepseek-official)。留空 = 跟随全局默认模型"),
   model: Schema.string()
-    .description("固定模型 id(如 deepseek-flash)。留空 = 跟随全局默认 —— 也就是说你在网页里换模型时,bot 会跟着换"),
+    .description("固定模型 id(如 deepseek-flash)。留空 = 跟随全局默认;手机上 #模型 N 指定的最优先(直到 #模型 默认 或在这里改模型字段)"),
   reasoningEffort: Schema.string()
     .description("思考等级(部分网关带工具时只接受 off;DeepSeek 可用 high 等)。留空 = 用该模型的默认"),
   allowFrom: Schema.array(Schema.string())

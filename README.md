@@ -89,7 +89,7 @@ Other commands: `clawbot status` shows who is linked, `clawbot logout` unlinks (
 
 Open **Plugins → wechat-clawbot → 微信 Bot** in the DSH web sidebar. Most changes apply immediately and the WeChat connection stays up (the two switches marked below restart the WeChat listener for a few seconds):
 
-- **Model**: pin a provider / model / reasoning effort for the bot. Leave it empty to follow DSH's global default.
+- **Model**: pin a provider / model / reasoning effort for the bot. Leave it empty to follow DSH's global default. You can also switch from WeChat: `#模型` lists what is routable, `#模型 N` picks one (remembered across restarts), `#模型 默认` returns to what this card pins; editing the model fields here takes control back.
 - **Who may message the bot**: only you (the person who scanned) by default. Add WeChat user ids to let others in.
 - **Images**: whether photos go straight to the model, and how outgoing images are resized and compressed.
 - **空闲时整理对话** (tidy up while idle): on by default. Off leaves only DSH's own compaction, which runs right before a reply and makes that reply wait.
@@ -125,7 +125,7 @@ components should say "running". If you just upgraded DSH, see the [install & tr
 
 **An alarm did not ring**: on the iPhone, check three things: it runs iOS 26.2 or later; Settings → your name → Find My → My Location is this iPhone; and in Settings → Apps → Reminders, **Alarms** under "Allow Reminders to Access" is on (if it isn't there yet, mark any reminder urgent by hand once and allow the prompt).
 
-**I want the bot on a different model**: pin one in the 微信 Bot settings. Then switching models in the web UI no longer affects the bot.
+**I want the bot on a different model**: send `#模型` in WeChat and pick one (`#模型 N`). The bot remembers the pick across restarts; `#模型 默认` returns to the model pinned in the 微信 Bot settings, and editing the model fields there takes control back the same way.
 
 More on installing, upgrading and troubleshooting: [wechat-clawbot-INSTALL.md](wechat-clawbot-INSTALL.md) (in Chinese).
 It is written for an AI agent installing the plugin for you, and it works just as well for people.

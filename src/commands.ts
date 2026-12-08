@@ -64,8 +64,9 @@ const HELP: ReadonlyArray<readonly [name: string, summary: string]> = [
   ["#拒绝", "拒绝挂着的权限请求"],
   ["#审批自检", "当场验证审批卡片能不能到手机"],
   ["#审批策略", "看哪些只读操作现在不用问人"],
-  ["#模型", "列出可用模型"],
-  ["#模型 N", "把当前会话切到第 N 个模型"],
+  ["#模型", "列出可用模型，并显示当前在用哪个"],
+  ["#模型 N", "把当前会话切到第 N 个模型（微信会话会记住，重启也保持）"],
+  ["#模型 默认", "微信会话不再用手机指定的模型，回到设置里钉的"],
   ["#当前模式", "我现在的模式、会话与工作区"],
   ["#帮助", "这张清单"],
 ];
@@ -170,6 +171,27 @@ export interface CommandDeps {
   readonly approvalSelfCheck?: () => Promise<string>;
   /** `#审批策略` (D55): what the read-only auto-allow covers right now. */
   readonly approvalPolicy?: () => string;
+  /**
+   * `#模型 N` on the WeChat session (D56): the bridge adopts the pick as the
+   * session's own durable selection instead of letting the next wake revert
+   * it to the plugin's pin.
+   */
+  readonly adoptModelSelection?: (selection: {
+    provider: string;
+    model: string;
+    reasoningEffort?: string;
+  }) => Promise<{ ok: true } | { ok: false; message: string }>;
+  /**
+   * `#模型 默认` (D56): drop the phone's pick; the reply needs what routes
+   * now and which authority it came from.
+   */
+  readonly releaseModelSelection?: () => Promise<{
+    cleared: boolean;
+    selection?: { provider: string; model: string; reasoningEffort?: string };
+    from: "设置" | "部署默认" | "无";
+  }>;
+  /** What the WeChat session routes to right now (D56), with its authority. */
+  readonly modelStatus?: () => { provider: string; model: string; source: string } | undefined;
   /** Drop the pending 「已收到」receipt for this peer (D51). */
   readonly cancelAck?: () => void;
   /** Drop a mirror the relay still owes for a conversation that lost its binding. */
@@ -204,7 +226,11 @@ export function modeText(deps: CommandDeps): string {
   const capture = deps.captureReady === true
     ? `采集：开（${deps.captureBaseUrl ?? "工作台"}，链接直接发给我）`
     : "采集：关（设置里打开 captureEnabled 并填 token）";
-  const lines = [mode, `会话：${deps.sessionId}`, `工作区：${shortPath(cwd)}`, "模型：跟随会话自己的选择", capture];
+  const status = deps.modelStatus?.();
+  const model = status === undefined
+    ? "模型：跟随会话自己的选择"
+    : `模型：${status.model}（按${status.source}${status.source === "微信指定" ? "，#模型 默认 回设置" : ""}）`;
+  const lines = [mode, `会话：${deps.sessionId}`, `工作区：${shortPath(cwd)}`, model, capture];
   if (lookup.expired !== null) {
     const title = lookup.expired.title.trim() === "" ? lookup.expired.sessionId.slice(0, 8) : lookup.expired.title;
     lines.push("", `（之前的接管《${title}》因久无消息已自动交还）`);
@@ -517,9 +543,17 @@ export function modelChoices(catalog: ModelCatalogLike): ModelChoice[] {
 }
 
 /**
- * `#模型` / `#模型 N` — list the routable models, or point this conversation at
- * one of them (Q3: all of them — the catalogue already excludes what is not
- * routable, and a list that hides providers is a list you cannot trust).
+ * `#模型` / `#模型 N` / `#模型 默认` — list the routable models, point this
+ * conversation at one of them, or drop the phone's pick (Q3: all of them — the
+ * catalogue already excludes what is not routable, and a list that hides
+ * providers is a list you cannot trust).
+ *
+ * D56: on the WeChat session the switch goes through the bridge
+ * (`adoptModelSelection`), which makes it the session's durable selection AND
+ * survives restarts — the host's `selectModel` alone never did, because the
+ * next wake re-imposed the plugin's pin over it. Conversations under `#接管`
+ * keep using the host API: the plugin does not manage their routes, so the
+ * host's own per-session selection is already the truth there.
  */
 async function modelCommand(deps: CommandDeps, arg: string): Promise<string> {
   const catalog = await readModelCatalog(deps.ctx);
@@ -530,14 +564,47 @@ async function modelCommand(deps: CommandDeps, arg: string): Promise<string> {
   const lookup = deps.modes === undefined || deps.peer === undefined
     ? { binding: null }
     : deps.modes.lookup(deps.peer);
+  const relaying = lookup.binding !== null;
   const target = lookup.binding?.sessionId ?? deps.sessionId;
-  const where = lookup.binding === null
-    ? ""
-    : `（切的是接管中的《${lookup.binding.title.trim() === "" ? shortSessionId(lookup.binding.sessionId) : lookup.binding.title}》）`;
+  const where = relaying
+    ? `（切的是接管中的《${lookup.binding?.title.trim() === "" ? shortSessionId(lookup.binding.sessionId) : lookup.binding?.title}》）`
+    : "";
+
+  // `#模型 默认` — give the phone's pick back to the settings pin / deployment
+  // default. Meaningless for a takeover conversation: that one was never
+  // managed here to begin with.
+  if (arg === "默认") {
+    if (relaying) {
+      record(deps, { command: "模型", args: { clear: true }, result: "noop", summary: "接管中，没有默认可回" });
+      return "接管中的会话自己记模型，「#模型 默认」只管微信会话。";
+    }
+    if (deps.releaseModelSelection === undefined) {
+      return "模型控制没接上（这个组合没有微信桥）。";
+    }
+    const back = await deps.releaseModelSelection();
+    if (back.selection === undefined) {
+      record(deps, { command: "模型", args: { clear: true }, result: "ok", summary: "清掉了手机指定的模型" });
+      return "已清掉手机指定的模型。现在没有设置钉的、也读不到全局默认，会话按它自己上次的选择走。";
+    }
+    const label = back.from === "设置" ? "设置里钉的" : "部署默认的";
+    record(deps, {
+      command: "模型",
+      args: { clear: true, provider: back.selection.provider, model: back.selection.model },
+      result: back.cleared ? "ok" : "noop",
+      summary: back.cleared ? `回到${label} ${back.selection.model}` : `本来就在按${label}走 ${back.selection.model}`,
+    });
+    return back.cleared
+      ? `已回到${label} ${back.selection.model}。`
+      : `本来就没在用手机指定的模型（当前按${label}走 ${back.selection.model}）。`;
+  }
 
   if (arg === "") {
     const shown = choices.slice(0, MODEL_LIMIT);
     const lines = [`可用模型 ${choices.length} 个${where}：`];
+    const status = relaying ? undefined : deps.modelStatus?.();
+    if (status !== undefined) {
+      lines.push(`当前：${status.model}（按${status.source}${status.source === "微信指定" ? "，#模型 默认 回到设置钉的" : ""}）`);
+    }
     let provider = "";
     shown.forEach((choice, i) => {
       if (choice.providerName !== provider) {
@@ -558,11 +625,36 @@ async function modelCommand(deps: CommandDeps, arg: string): Promise<string> {
     return `没有第 ${arg} 个。发「#模型」看清单。`;
   }
   const choice = choices[index - 1]!;
-  const selected = await selectDshModel(deps.ctx, target, {
+  const selection = {
     provider: choice.provider,
     model: choice.model,
     ...(choice.effort === undefined ? {} : { reasoningEffort: choice.effort }),
-  });
+  };
+
+  // The WeChat session's own switch (D56): adopt through the bridge, which
+  // remembers it across restarts. Compositions without the bridge fall back
+  // to the host API — there nothing re-imposes a pin over it.
+  if (!relaying && deps.adoptModelSelection !== undefined) {
+    const adopted = await deps.adoptModelSelection(selection);
+    if (!adopted.ok) {
+      record(deps, { command: "模型", args: { index }, result: "failed", summary: adopted.message });
+      return `切换失败：${adopted.message}`;
+    }
+    const effort = choice.effort === undefined ? "" : ` · 推理 ${choice.effort}`;
+    deps.note?.(
+      `[命令] ${clockText((deps.now ?? Date.now)())} #模型 ${index} → 微信会话改走 ${choice.providerName} / ${choice.label}`
+      + `${choice.effort === undefined ? "" : `（推理 ${choice.effort}）`}；重启也保持，「#模型 默认」回到设置钉的。`,
+    );
+    record(deps, {
+      command: "模型",
+      args: { index, ...selection },
+      result: "ok",
+      summary: `切到 ${choice.providerName} / ${choice.label}（微信记住）`,
+    });
+    return `已切到 ${choice.providerName} / ${choice.label}${effort}（微信会话记住了，重启也保持；#模型 默认 回到设置钉的）`;
+  }
+
+  const selected = await selectDshModel(deps.ctx, target, selection);
   if (!selected.ok) {
     record(deps, { command: "模型", args: { index }, result: "failed", summary: selected.message });
     return `切换失败：${selected.message}`;

@@ -79,6 +79,70 @@ export function sessionMarkerPath(sessionId: string): string {
   return path.join(resolveStateDir(), "sessions", `${sessionId}.json`);
 }
 
+/**
+ * The model the owner picked from WeChat (`#模型 N`, D56).
+ *
+ * Plain JSON, written atomically like every other state file. The bridge
+ * treats it as the top authority for the WeChat session's route — above the
+ * plugin's own pin and above the deployment default — until `#模型 默认`
+ * drops it or a model edit on the settings card retakes control.
+ */
+export type ModelChoice = {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+  /** When it was picked, for the log line at startup. */
+  at?: number;
+};
+
+/** Path of the phone-picked model choice. */
+export function modelChoicePath(): string {
+  return path.join(resolveStateDir(), "model-choice.json");
+}
+
+/** The stored choice, or undefined when absent or unreadable. */
+export function readModelChoice(): ModelChoice | undefined {
+  try {
+    const raw = JSON.parse(fs.readFileSync(modelChoicePath(), "utf-8")) as Partial<ModelChoice>;
+    if (typeof raw.provider !== "string" || raw.provider.trim() === "") return undefined;
+    if (typeof raw.model !== "string" || raw.model.trim() === "") return undefined;
+    return {
+      provider: raw.provider.trim(),
+      model: raw.model.trim(),
+      ...(typeof raw.reasoningEffort === "string" && raw.reasoningEffort.trim() !== ""
+        ? { reasoningEffort: raw.reasoningEffort.trim() }
+        : {}),
+      ...(typeof raw.at === "number" && Number.isFinite(raw.at) ? { at: raw.at } : {}),
+    };
+  } catch {
+    // Absent or corrupt: no phone choice, which is the pre-D56 state.
+    return undefined;
+  }
+}
+
+/** Persist the phone-picked choice (atomic: tmp then rename). */
+export function saveModelChoice(choice: ModelChoice): void {
+  try {
+    fs.mkdirSync(resolveStateDir(), { recursive: true });
+    const tmp = `${modelChoicePath()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(choice, null, 2), "utf-8");
+    fs.renameSync(tmp, modelChoicePath());
+  } catch (err) {
+    // The live ref is already updated; a failed write only means the choice
+    // does not survive a restart, which the next `#模型 N` fixes.
+    logger.warn(`saveModelChoice: failed err=${String(err)}`);
+  }
+}
+
+/** Drop the stored choice (`#模型 默认`). */
+export function clearModelChoice(): void {
+  try {
+    fs.unlinkSync(modelChoicePath());
+  } catch {
+    // Already gone is the common case.
+  }
+}
+
 /** Whether the WeChat session was previously created by this plugin. */
 export function wasSessionCreated(sessionId: string): boolean {
   try {

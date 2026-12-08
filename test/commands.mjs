@@ -320,6 +320,103 @@ store.release("wxid_me");
 // A host without the service says so instead of an empty list.
 check("#模型 without a catalogue explains itself", (await run("#模型", { ctx: fakeCtx })).includes("读不到模型清单"));
 
+// ---------------------------------------------------------------- the phone's model pick (D56)
+//
+// The WeChat session's switch goes through the bridge: the plugin pins a
+// model and re-imposes it on every wake, so the host's per-session
+// selectModel alone would be reverted by the very next message.
+
+check("help lists #模型 默认", help.includes("#模型 默认"), help);
+
+let adopted = null;
+const adoptDeps = (extra = {}) => ({
+  adoptModelSelection: async (selection) => { adopted = selection; return { ok: true }; },
+  releaseModelSelection: async () => released,
+  modelStatus: () => ({ provider: "opencode-go", model: "glm-5.3", source: "微信指定" }),
+  ...extra,
+});
+let released = { cleared: true, selection: { provider: "deepseek-official", model: "deepseek-flash" }, from: "设置" };
+
+picked = null;
+const adoptReply = await run("#模型 2", { ctx: catalogCtx, ...adoptDeps() });
+check("the WeChat session's switch goes through the bridge", adopted?.model === "deepseek-v4.1-pro", JSON.stringify(adopted));
+check("the host's selectModel is not used for the WeChat session", picked === null, JSON.stringify(picked));
+check("the reply says the pick is remembered", adoptReply.includes("重启也保持"), adoptReply);
+check("the reply names the way back", adoptReply.includes("#模型 默认"), adoptReply);
+check("the reply names what it picked", adoptReply.includes("V4.1 Pro"), adoptReply);
+
+// The agent gets one note (D29): it is the one whose brain was swapped.
+notes.length = 0;
+await run("#模型 1", { ctx: catalogCtx, ...adoptDeps() });
+check("a model switch leaves one note", notes.length === 1 && notes[0].includes("#模型 1"), notes.join(" | "));
+check("the note tells the agent the switch is durable", notes[0].includes("重启也保持"), notes[0]);
+
+// A failed adoption is refused, not remembered.
+adopted = null;
+const failedAdopt = await run("#模型 2", { ctx: catalogCtx, adoptModelSelection: async () => ({ ok: false, message: "provider 说没有这个模型" }) });
+check("a failed adoption is refused", failedAdopt.includes("切换失败"), failedAdopt);
+check("a failed adoption adopts nothing", adopted === null, JSON.stringify(adopted));
+
+// The listing shows what routes right now, and which authority owns it.
+const listReply = await run("#模型", { ctx: catalogCtx, ...adoptDeps() });
+check("the listing shows the current model", listReply.includes("当前：glm-5.3"), listReply);
+check("the listing names the authority", listReply.includes("按微信指定"), listReply);
+check("the listing points at the way back", listReply.includes("#模型 默认"), listReply);
+const pinList = await run("#模型", {
+  ctx: catalogCtx,
+  modelStatus: () => ({ provider: "deepseek-official", model: "deepseek-flash", source: "插件配置" }),
+});
+check("the listing names the settings pin as the authority", pinList.includes("按插件配置"), pinList);
+check("the pin needs no way back", !pinList.includes("回到设置钉的"), pinList);
+
+// #模型 默认 hands the route back to whatever the settings say.
+released = { cleared: true, selection: { provider: "deepseek-official", model: "deepseek-flash" }, from: "设置" };
+const backReply = await run("#模型 默认", { ctx: catalogCtx, ...adoptDeps() });
+check("#模型 默认 says what it went back to", backReply.includes("已回到设置里钉的 deepseek-flash"), backReply);
+
+released = { cleared: false, selection: { provider: "deepseek-official", model: "deepseek-flash" }, from: "设置" };
+const noopBack = await run("#模型 默认", { ctx: catalogCtx, ...adoptDeps() });
+check("a release with no override is a no-op that says the current route", noopBack.includes("本来就没在用"), noopBack);
+
+released = { cleared: true, from: "无" };
+const bareBack = await run("#模型 默认", { ctx: catalogCtx, ...adoptDeps() });
+check("a release with nothing to fall back to says the session keeps its own choice", bareBack.includes("按它自己上次的选择走"), bareBack);
+
+check("#模型 默认 without the bridge says so", (await run("#模型 默认", { ctx: catalogCtx })).includes("模型控制没接上"));
+
+// While relaying, 默认 is meaningless and N still uses the host API.
+store.bind("wxid_me", { sessionId: "session-alpha", title: "重构导入流程" });
+adopted = null;
+picked = null;
+const relayBack = await run("#模型 默认", { ctx: catalogCtx, ...adoptDeps() });
+check("#模型 默认 during a relay explains itself", relayBack.includes("只管微信会话"), relayBack);
+const relaySwitch = await run("#模型 2", { ctx: catalogCtx, ...adoptDeps() });
+check("#模型 N during a relay still uses the host API", picked?.sessionId === "session-alpha" && adopted === null, JSON.stringify({ picked, adopted }));
+store.release("wxid_me");
+
+// #当前模式 names the model only when the status is wired up.
+const modeReply = await run("#当前模式", { ctx: fakeCtx, ...adoptDeps() });
+check("#当前模式 names the current model", modeReply.includes("模型：glm-5.3"), modeReply);
+check("#当前模式 names the authority", modeReply.includes("按微信指定"), modeReply);
+const modeNoStatus = await run("#当前模式", { ctx: fakeCtx });
+check("#当前模式 without a status keeps the old line", modeNoStatus.includes("跟随会话自己的选择"), modeNoStatus);
+
+// The ledger sees both the switch and the way back.
+const modelRecords = [];
+const modelLedger = { record: (draft) => modelRecords.push(draft) };
+modelRecords.length = 0;
+await run("#模型 2", { ctx: catalogCtx, ...adoptDeps(), ...modelLedger });
+check("an adopted switch is recorded with its model", modelRecords[0]?.args?.model === "deepseek-v4.1-pro", JSON.stringify(modelRecords));
+check("an adopted switch is an ok record", modelRecords[0]?.result === "ok", JSON.stringify(modelRecords));
+modelRecords.length = 0;
+released = { cleared: true, selection: { provider: "deepseek-official", model: "deepseek-flash" }, from: "设置" };
+await run("#模型 默认", { ctx: catalogCtx, ...adoptDeps(), ...modelLedger });
+check("#模型 默认 is recorded with what it went back to", modelRecords[0]?.args?.model === "deepseek-flash" && modelRecords[0]?.result === "ok", JSON.stringify(modelRecords));
+modelRecords.length = 0;
+released = { cleared: false, selection: { provider: "deepseek-official", model: "deepseek-flash" }, from: "设置" };
+await run("#模型 默认", { ctx: catalogCtx, ...adoptDeps(), ...modelLedger });
+check("a no-op release is recorded as a no-op", modelRecords[0]?.result === "noop", JSON.stringify(modelRecords));
+
 // #允许 / #拒绝 answer the pending approval and let the approval path print its own receipt.
 let decisions = [];
 const answered = await run("#允许", { approve: (d) => { decisions.push(d); return "answered"; } });
