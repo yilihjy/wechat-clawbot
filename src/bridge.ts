@@ -16,7 +16,6 @@ import {
   type Agent,
   type AgentHandle,
   type ModelSelection,
-  type ModelSelectionRef,
 } from "@deepseek-ai/dsh-agent";
 import { SessionId, type Session, type SessionEvent } from "@deepseek-ai/dsh-session";
 import { createUserMessage, type UserMessage } from "@deepseek-ai/dsh-llm";
@@ -761,7 +760,7 @@ export class WechatBridge {
    * so writing a new value here switches the model from the next step onward —
    * no reinstall, no restart, no dropped WeChat connection.
    */
-  private readonly selectionRef: ModelSelectionRef = { current: undefined, assembled: undefined };
+  private readonly selectionRef: { current: ModelSelection | undefined } = { current: undefined };
 
   /**
    * The model the owner picked from WeChat (`#模型 N`, D56), or null once
@@ -878,10 +877,10 @@ export class WechatBridge {
     this.selectionRef.current = selection;
     this.recordSelection("装上");
     try {
-      // Before DSH 0.2.2 this pins the route per request; from 0.2.2 it takes one
-      // argument, ignores the selection and only adds the "model changed" notice
-      // (the host adds it for agents it composes; this plugin composes its own).
-      installModelSelection(agentCtx, this.selectionRef);
+      // DSH 0.3.0's one-argument installModelSelection only adds the "model
+      // changed" notice; the route itself is recorded through `agent.model`
+      // (see recordSelection).
+      installModelSelection(agentCtx);
       this.selectionInstalled.add(agentCtx);
       const authority = this.readPhoneChoice() !== null
         ? " ,微信指定的"

@@ -14,7 +14,6 @@
  */
 import type { Context } from "@deepseek-ai/cordis";
 
-import { installModelSelection } from "@deepseek-ai/dsh-agent";
 import { ReasoningEffortId } from "@deepseek-ai/dsh-llm";
 import { logger } from "./ilink/util/logger.js";
 
@@ -39,15 +38,20 @@ export function registerSubagentModelPolicy(ctx: Context, policy: SubagentModelP
       // Only children created at or below this session; if a descendant of
       // the child exists it inherits this selection through its own
       // parentSession chain anyway (each level is its own agent/created).
-      const selection = {
-        current: {
-          provider: policy.provider,
-          model: policy.model,
-          reasoningEffort: ReasoningEffortId(policy.reasoningEffort),
-        },
-        assembled: undefined,
+      const target = agent as typeof agent & {
+        model?: { select(selection: { provider: string; model: string; reasoningEffort?: string }): void };
       };
-      installModelSelection(agent.ctx, selection);
+      if (typeof target.model?.select !== "function") {
+        logger.warn(`subagent-model: agent ${String(agent.id)} has no model selector; policy not applied`);
+        return undefined;
+      }
+      // DSH 0.3.0 records the child's route with a durable model/selection
+      // event instead of pinning it through installModelSelection.
+      target.model.select({
+        provider: policy.provider,
+        model: policy.model,
+        reasoningEffort: ReasoningEffortId(policy.reasoningEffort),
+      });
       logger.info(
         `subagent-model: wechat subagent ${String(agent.id)} -> ${policy.provider}/${policy.model} reasoningEffort=${policy.reasoningEffort}`,
       );
